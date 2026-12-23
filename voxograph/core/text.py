@@ -66,6 +66,12 @@ def _roman_match_to_words(roman_str: str) -> str:
     capitalisation fits their context (heading vs. inline), so there is a
     single, unambiguous place that decides the final case.
     """
+    # Guard against single-letter non-small numerals like 'C', 'D', 'L', 'M'
+    # which in headings/keywords ("Appendix C", "Section D") are almost always
+    # alphabetical labels rather than 100/500/50/1000.
+    stripped = roman_str.strip().upper()
+    if len(stripped) == 1 and stripped in ('L', 'C', 'D', 'M'):
+        return roman_str
     n = _roman_to_int(roman_str)
     if n == 0:
         return roman_str

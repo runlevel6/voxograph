@@ -39,6 +39,8 @@ def _popen_run(args, stop_event=None, on_stderr_line=None, **kwargs):
     so callers can do real-time progress parsing without duplicating the
     stream-draining logic themselves.
     """
+    if kwargs.get('text') and 'errors' not in kwargs:
+        kwargs['errors'] = 'replace'
     proc = subprocess.Popen(args, **kwargs)
 
     stdout_lines, stderr_lines = [], []
@@ -126,7 +128,7 @@ def create_m4b(chapter_files, filename, cover_image, output_folder, chapters_txt
     Returns True only when ffmpeg finished successfully and the M4B exists,
     so callers can avoid deleting the source WAVs after a failed encode.
     """
-    m4b_name = filename.replace('.epub', '.m4b')
+    m4b_name = f'{Path(filename).stem}.m4b'
     m4b_dir = Path(output_folder) / Path(m4b_name).stem
     m4b_dir.mkdir(parents=True, exist_ok=True)
     final_filename = m4b_dir / m4b_name
@@ -151,7 +153,8 @@ def create_m4b(chapter_files, filename, cover_image, output_folder, chapters_txt
     # output_folder don't stomp on each other's temp files.
     cover_file_path = None
     if cover_image:
-        cover_file_path = Path(output_folder) / f'cover_temp_{uuid.uuid4().hex[:8]}.jpg'
+        cover_ext = '.png' if cover_image.startswith(b'\x89PNG\r\n\x1a\n') else '.jpg'
+        cover_file_path = Path(output_folder) / f'cover_temp_{uuid.uuid4().hex[:8]}{cover_ext}'
         cover_file_path.write_bytes(cover_image)
         ffmpeg_command.extend(['-i', str(cover_file_path)])
         ffmpeg_command.extend([
@@ -223,6 +226,8 @@ def create_m4b(chapter_files, filename, cover_image, output_folder, chapters_txt
     except RuntimeError as e:
         print(str(e))
     finally:
+        if not encoded and final_filename.exists():
+            final_filename.unlink(missing_ok=True)
         list_file_path.unlink(missing_ok=True)
         if cover_file_path and cover_file_path.exists():
             cover_file_path.unlink()
@@ -248,6 +253,14 @@ def probe_duration(file_name):
         return 0.0
 
 
+def _escape_ffmetadata(value):
+    """Escape special characters required by ffmpeg's FFMETADATA1 format."""
+    text = str(value or '').replace('\r\n', '\n').replace('\r', '\n')
+    for ch in ('\\', '=', ';', '#', '\n'):
+        text = text.replace(ch, '\\' + ch)
+    return text
+
+
 def create_index_file(title, creator, chapter_mp3_files, output_folder):
     """Write ffmpeg chapter metadata and return (total_audio_secs, chapters_txt_path).
 
@@ -259,9 +272,13 @@ def create_index_file(title, creator, chapter_mp3_files, output_folder):
     chapters_txt_path = Path(output_folder) / f"chapters_{uuid.uuid4().hex[:8]}.txt"
     total_secs = 0.0
     with open(chapters_txt_path, "w", encoding="utf-8") as f:
-        f.write(f";FFMETADATA1\ntitle={title}\nartist={creator}\n\n")
+        f.write(
+            f";FFMETADATA1\n"
+            f"title={_escape_ffmetadata(title)}\n"
+            f"artist={_escape_ffmetadata(creator)}\n\n"
+        )
         start = 0
-        for i, c in enumerate(chapter_mp3_files):
+        for i, c in enumerate(chapter_mp3_files, start=1):
             duration = probe_duration(c)
             total_secs += duration
             end = start + int(duration * 1000)

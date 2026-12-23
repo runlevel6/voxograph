@@ -257,6 +257,14 @@ def _try_gemini_models(func, *args, stop_event=None, post_event=None, models=Non
                 failed_models += 1
                 if stop_event and stop_event.is_set():
                     raise
+                # Model not found (404): skip this model permanently for this
+                # run and try the next one instead of aborting the whole list.
+                if _is_model_not_found_error(e):
+                    _mark_exhausted(model)
+                    quota_models += 1
+                    print(f'\033[93m[AI] Model {model} is unavailable (not found). '
+                          f'Trying next model...\033[0m')
+                    continue
                 # Permanent error: not model-specific, so no point trying others.
                 if not _is_retryable_gemini_error(e):
                     print(f'\033[91m[AI] Model {model} failed with non-retryable error: {e}\033[0m')
@@ -289,6 +297,14 @@ def _try_gemini_models(func, *args, stop_event=None, post_event=None, models=Non
                                                      stop_event=stop_event, label=model, **kwargs)
                 except Exception as retry_exc:
                     last_exc = retry_exc
+                    if stop_event and stop_event.is_set():
+                        raise
+                    if _is_model_not_found_error(retry_exc):
+                        _mark_exhausted(model)
+                        quota_models += 1
+                        print(f'\033[93m[AI] Model {model} is unavailable (not found). '
+                              f'Trying next model...\033[0m')
+                        continue
                     if not _is_retryable_gemini_error(retry_exc):
                         print(f'\033[91m[AI] Model {model} retry failed with '
                               f'non-retryable error: {retry_exc}\033[0m')
@@ -305,7 +321,7 @@ def _try_gemini_models(func, *args, stop_event=None, post_event=None, models=Non
                           f'{retry_exc}. Trying next model...\033[0m')
         if failed_models and quota_models == failed_models:
             give_up_for_quota = True
-            print('\033[91m[AI] Every model is out of daily quota. '
+            print('\033[91m[AI] Every model is out of daily quota or unavailable. '
                   'Not waiting for a reset that is hours away.\033[0m')
             break
         if round_index < len(_GEMINI_RETRY_DELAYS_SECS):
@@ -314,7 +330,9 @@ def _try_gemini_models(func, *args, stop_event=None, post_event=None, models=Non
                   f'{delay // 60} minute(s) before retrying the full list '
                   f'(round {round_index + 2}/{total_rounds})...\033[0m')
             _sleep_with_stop_event(delay, stop_event)
-    if post_event and last_exc and _is_retryable_gemini_error(last_exc):
+    if last_exc is None:
+        last_exc = RuntimeError('Every AI model is out of daily quota or unavailable.')
+    if post_event and _is_retryable_gemini_error(last_exc):
         post_event('CORE_AI_RETRY_EXHAUSTED', message=f'All models failed. Last error: {last_exc}')
     if not give_up_for_quota:
         print(f'\033[91m[AI] All {len(model_list)} models failed across '
@@ -322,22 +340,48 @@ def _try_gemini_models(func, *args, stop_event=None, post_event=None, models=Non
     raise last_exc
 
 
-# Models known to be out of daily quota during THIS run. Once a model reports
-# a daily-quota error it is useless for the rest of the run (the free-tier
-# quota is per model per day), so every subsequent request skips it outright
-# instead of burning an _GEMINI_REQUEST_TIMEOUT_SECS wait to rediscover it.
+# Models known to be out of daily quota (or 404 unavailable) during THIS day.
+# Once a model reports a daily-quota error it is useless for the rest of the
+# day (the free-tier quota is per model per day), so subsequent requests skip
+# it outright. The set automatically resets when the calendar date rolls over,
+# and callers can also call clear_exhausted_models() (e.g. when switching keys).
 _EXHAUSTED_MODELS = set()
+_EXHAUSTED_MODELS_DATE = time.strftime('%Y-%m-%d')
 _EXHAUSTED_MODELS_LOCK = threading.Lock()
+
+
+def _reset_exhausted_if_new_day():
+    global _EXHAUSTED_MODELS_DATE
+    today = time.strftime('%Y-%m-%d')
+    if today != _EXHAUSTED_MODELS_DATE:
+        _EXHAUSTED_MODELS.clear()
+        _EXHAUSTED_MODELS_DATE = today
+
+
+def clear_exhausted_models():
+    """Clear the cached set of daily-quota-exhausted models."""
+    with _EXHAUSTED_MODELS_LOCK:
+        _EXHAUSTED_MODELS.clear()
 
 
 def _is_exhausted(model):
     with _EXHAUSTED_MODELS_LOCK:
+        _reset_exhausted_if_new_day()
         return model in _EXHAUSTED_MODELS
 
 
 def _mark_exhausted(model):
     with _EXHAUSTED_MODELS_LOCK:
+        _reset_exhausted_if_new_day()
         _EXHAUSTED_MODELS.add(model)
+
+
+def _is_model_not_found_error(exc) -> bool:
+    """True when the error indicates this specific model does not exist (404)."""
+    if isinstance(exc, DeepSeekAPIError):
+        return exc.status_code == 404
+    msg = str(exc)
+    return 'NOT_FOUND' in msg or '404' in msg
 
 
 def _is_retryable_gemini_error(exc) -> bool:
@@ -962,6 +1006,10 @@ def _ai_rewrite_single_chunk(text, api_key, model='gemini-flash', stop_event=Non
         corrected = raw
 
     if not corrected or len(corrected) > len(text) * 2:
+        return text
+    if len(text) >= 200 and len(corrected) < len(text) * 0.5:
+        print(f'\033[93mAI rewrite shrank text drastically '
+              f'({len(text)} -> {len(corrected)} chars); keeping original text.\033[0m')
         return text
     return corrected
 

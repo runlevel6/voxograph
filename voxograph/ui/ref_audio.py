@@ -76,7 +76,7 @@ class RefAudioMixin:
                 return ''
             path = dialog.GetPath()
             self.selected_ref_audio = path
-            self.ref_audio_text_input.SetValue(path)
+            self.ref_audio_text_input.ChangeValue(path)
             self._sync_ref_audio_hint()
             self.save_current_settings()
             return path
@@ -87,7 +87,7 @@ class RefAudioMixin:
         """Forget the configured Chatterbox reference audio."""
         self.selected_ref_audio = ''
         if getattr(self, 'ref_audio_text_input', None):
-            self.ref_audio_text_input.SetValue('')
+            self.ref_audio_text_input.ChangeValue('')
         self._sync_ref_audio_hint()
         self.save_current_settings()
     def _sync_ref_audio_text(self):
@@ -98,11 +98,11 @@ class RefAudioMixin:
         path = self.get_ref_audio()
         stored = getattr(self, 'selected_ref_audio', '')
         if path:
-            ctrl.SetValue(path)
+            ctrl.ChangeValue(path)
         elif self.get_preset_source() == 'preset':
-            ctrl.SetValue('')          # no sample built yet for this voice
+            ctrl.ChangeValue('')          # no sample built yet for this voice
         else:
-            ctrl.SetValue(stored if os.path.exists(stored) else '')
+            ctrl.ChangeValue(stored if os.path.exists(stored) else '')
     def _sync_ref_audio_hint(self):
         """Report where the clone source comes from, or what is still missing."""
         hint = getattr(self, 'ref_audio_hint', None)

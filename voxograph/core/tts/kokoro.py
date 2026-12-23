@@ -38,9 +38,11 @@ def gen_audio_segments(pipeline, text, voice, speed, stats=None, max_sentences=N
         if max_sentences is not None and i >= max_sentences:  # fix #3: >= not >, and treat 0 correctly
             break
         for gs, ps, audio in pipeline(sent.text, voice=voice, speed=speed, split_pattern=r'\n\n\n'):
-            # Fix: Kokoro returns a torch tensor; convert to numpy array so
-            # that numpy operations (linspace dtype, arithmetic) work correctly.
-            if hasattr(audio, 'numpy'):
+            # Fix: Kokoro returns a torch tensor (possibly on CUDA when default
+            # device is 'cuda'); move to CPU before converting to numpy.
+            if hasattr(audio, 'detach'):
+                audio = audio.detach().cpu().numpy()
+            elif hasattr(audio, 'numpy'):
                 audio = audio.numpy()
 
             # Apply a short 5 ms fade-in / fade-out to each segment to
@@ -52,9 +54,11 @@ def gen_audio_segments(pipeline, text, voice, speed, stats=None, max_sentences=N
         if stats:
             stats.processed_chars += len(sent.text)
             tts_share = getattr(stats, 'tts_progress_share', 1.0)
-            stats.progress = int(
-                stats.processed_chars / stats.total_chars * tts_share * 100)
-            remaining_tts = (stats.total_chars - stats.processed_chars) / stats.chars_per_sec
+            ratio = (min(stats.processed_chars / stats.total_chars, 1.0)
+                     if stats.total_chars > 0 else 1.0)
+            stats.progress = min(100, max(0, int(ratio * tts_share * 100)))
+            remaining_chars = max(0, stats.total_chars - stats.processed_chars)
+            remaining_tts = remaining_chars / max(stats.chars_per_sec, 1e-6)
             remaining_encode = getattr(stats, 'estimated_encode_secs', 0)
             stats.eta = strfdelta(remaining_tts + remaining_encode)
             if post_event:
@@ -67,6 +71,8 @@ def gen_audio_segments(pipeline, text, voice, speed, stats=None, max_sentences=N
 def gen_text(text, voice=DEFAULT_VOICE, output_file='text.wav', speed=1, play=False):
     pipeline = KPipeline(lang_code=lang_code_from_voice(voice))
     audio_segments = gen_audio_segments(pipeline, text, voice=voice, speed=speed)
+    if not audio_segments:
+        return
     final_audio = np.concatenate(audio_segments)
     soundfile.write(output_file, final_audio, sample_rate)
     if play:

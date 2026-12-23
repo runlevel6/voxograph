@@ -48,6 +48,7 @@ class MainWindow(
         self.Bind(EVENTS['CORE_AI_REWRITE'][1], self.on_core_ai_rewrite)
         self.Bind(EVENTS['CORE_AI_RETRY_EXHAUSTED'][1], self.on_core_ai_retry_exhausted)
         self.Bind(EVENTS['CORE_ERROR'][1], self.on_core_error)
+        self.Bind(EVENTS['CORE_CANCELLED'][1], self.on_core_cancelled)
         self.Bind(EVENTS['CORE_FINISHED'][1], self.on_core_finished)
 
         self.settings = load_settings()

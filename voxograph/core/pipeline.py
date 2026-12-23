@@ -97,7 +97,7 @@ def main(file_path, voice=None, pick_manually=False, speed=1, output_folder='.',
     print(f"Voice selected: {voice}")
 
     filename = Path(file_path).name
-    extension = '.epub'
+    file_stem = Path(file_path).stem
     try:
         book = epub.read_epub(file_path)
     except Exception as e:
@@ -262,8 +262,8 @@ def main(file_path, voice=None, pick_manually=False, speed=1, output_folder='.',
 
     def _chapter_wav_path(i, chapter):
         xhtml_file_name = chapter.get_name().replace(' ', '_').replace('/', '_').replace('\\', '_')
-        return Path(output_folder) / filename.replace(
-            extension, f'_chapter_{i}_{voice}{engine_tag}_{speed_tag}_{xhtml_file_name}.wav')
+        return Path(output_folder) / (
+            f'{file_stem}_chapter_{i}_{voice}{engine_tag}_{speed_tag}_{xhtml_file_name}.wav')
 
     def _recreate_chatterbox_bridge():
         """Create a new ChatterboxBridge with the same settings."""
@@ -331,6 +331,7 @@ def main(file_path, voice=None, pick_manually=False, speed=1, output_folder='.',
         """
         if tts_engine == 'chatterbox':
             retries = 0
+            saved_processed_chars = stats.processed_chars
             while retries <= CHATTERBOX_MAX_RETRIES:
                 try:
                     return gen_audio_segments_chatterbox(
@@ -341,6 +342,7 @@ def main(file_path, voice=None, pick_manually=False, speed=1, output_folder='.',
                     raise
                 except ChatterboxError as e:
                     retries += 1
+                    stats.processed_chars = saved_processed_chars
                     if retries > CHATTERBOX_MAX_RETRIES:
                         print(f'\033[91mChatterbox generation failed after {CHATTERBOX_MAX_RETRIES} retries: {e}\033[0m')
                         if post_event:
@@ -355,7 +357,9 @@ def main(file_path, voice=None, pick_manually=False, speed=1, output_folder='.',
             on_halfway=on_halfway)
         return segments, sample_rate
 
+    intro_header = ' \u2013 '.join(p.strip() for p in (title, creator) if p and p.strip())
     chapter_wav_files = []
+    synthesis_failed = False
     try:
         for i, chapter in enumerate(selected_chapters, start=1):
             if stop_event and stop_event.is_set():
@@ -425,12 +429,14 @@ def main(file_path, voice=None, pick_manually=False, speed=1, output_folder='.',
                 while next_ai is not None and next_ai[0] == chapter.chapter_index:
                     if stop_event and stop_event.is_set():
                         print('Synthesis stopped by user during AI rewrite.')
+                        audio_segments = None
                         break
                     piece_text = next_ai[1]
-                    if i == 1 and first_piece:
-                        piece_text = f'{title} – {creator}.\n\n' + piece_text
+                    if i == 1 and first_piece and intro_header:
+                        piece_text = f'{intro_header}.\n\n' + piece_text
                     segments, piece_sr = _synthesize(piece_text, on_halfway=_on_halfway)
                     if segments is None:
+                        synthesis_failed = True
                         audio_segments = None
                         break
                     if piece_sr:
@@ -448,18 +454,26 @@ def main(file_path, voice=None, pick_manually=False, speed=1, output_folder='.',
                     # pieces so short they finish before the halfway point.
                     if fetch_state['thread'] is not None:
                         fetch_state['thread'].join()
-                    next_ai = fetch_state['piece']
+                        next_ai = fetch_state['piece']
+                    else:
+                        next_ai = next(ai_pieces, None)
                     fetch_state['piece'] = None
                     fetch_state['thread'] = None
                     if is_last:
                         break
                 if audio_segments is None:
+                    chapter_wav_files.remove(chapter_wav_path)
                     break
             else:
-                if i == 1:
-                    text = f'{title} – {creator}.\n\n' + text
-                segments, write_sample_rate = _synthesize(text)
+                synth_text = f'{intro_header}.\n\n' + text if (i == 1 and intro_header) else text
+                segments, write_sample_rate = _synthesize(synth_text)
                 if segments is None:
+                    synthesis_failed = True
+                    chapter_wav_files.remove(chapter_wav_path)
+                    break
+                if stop_event and stop_event.is_set():
+                    print('Synthesis stopped by user.')
+                    chapter_wav_files.remove(chapter_wav_path)
                     break
                 audio_segments = segments
 
@@ -474,11 +488,15 @@ def main(file_path, voice=None, pick_manually=False, speed=1, output_folder='.',
                 # is killed mid-write never leaves behind a partial WAV that a
                 # later "already exists" resume check would mistake for done.
                 tmp_wav_path = chapter_wav_path.with_suffix('.wav.tmp')
-                soundfile.write(tmp_wav_path, final_audio, write_sample_rate,
-                                format='WAV', subtype='PCM_16')
-                tmp_wav_path.replace(chapter_wav_path)
+                try:
+                    soundfile.write(tmp_wav_path, final_audio, write_sample_rate,
+                                    format='WAV', subtype='PCM_16')
+                    tmp_wav_path.replace(chapter_wav_path)
+                except Exception:
+                    tmp_wav_path.unlink(missing_ok=True)
+                    raise
                 end_time = time.time()
-                delta_seconds = end_time - start_time
+                delta_seconds = max(end_time - start_time, 1e-6)
                 chars_per_sec = len(text) / delta_seconds
                 print('Chapter written to', chapter_wav_path)
                 if post_event:
@@ -491,11 +509,17 @@ def main(file_path, voice=None, pick_manually=False, speed=1, output_folder='.',
         if bridge is not None:
             bridge.close()
 
-    if has_ffmpeg and not (stop_event and stop_event.is_set()):
-        # Fix: guard against an empty chapter_wav_files list (e.g. every
-        # chapter got skipped/empty) instead of feeding ffmpeg an empty
-        # concat list and failing with a confusing error.
-        if not chapter_wav_files:
+    if stop_event and stop_event.is_set():
+        if post_event:
+            post_event('CORE_CANCELLED')
+    elif not synthesis_failed:
+        if not has_ffmpeg:
+            if post_event:
+                post_event('CORE_ERROR', message='ffmpeg not found. Chapter WAV files were created, but the M4B could not be encoded.')
+        elif not chapter_wav_files:
+            # Fix: guard against an empty chapter_wav_files list (e.g. every
+            # chapter got skipped/empty) instead of feeding ffmpeg an empty
+            # concat list and failing with a confusing error.
             print('\033[93mNo audio was generated for any chapter — skipping M4B creation.\033[0m')
             if post_event:
                 post_event('CORE_ERROR', message='No audio was generated for any chapter.')
@@ -505,7 +529,10 @@ def main(file_path, voice=None, pick_manually=False, speed=1, output_folder='.',
                                      chapters_txt_path=chapters_txt_path,
                                      total_audio_secs=total_audio_secs, stats=stats,
                                      post_event=post_event, stop_event=stop_event)
-            if m4b_created:
+            if stop_event and stop_event.is_set():
+                if post_event:
+                    post_event('CORE_CANCELLED')
+            elif m4b_created:
                 delete_wav_files(chapter_wav_files)
                 if post_event:
                     stats.progress = 100

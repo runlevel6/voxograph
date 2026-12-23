@@ -7,13 +7,12 @@ import wx
 
 class EbookMixin:
     def open_epub(self, file_path):
-        if hasattr(self, 'selected_book'):
-            ai_enabled = self.ai_enabled_checkbox.GetValue() if (hasattr(self, 'ai_enabled_checkbox') and self.ai_enabled_checkbox) else self.settings.get('gemini_enabled', False)
-            self.splitter.DestroyChildren()
-        else:
-            ai_enabled = self.settings.get('gemini_enabled', False)
+        ai_enabled = (
+            self.ai_enabled_checkbox.GetValue()
+            if (hasattr(self, 'ai_enabled_checkbox') and self.ai_enabled_checkbox)
+            else self.settings.get('gemini_enabled', False)
+        )
 
-        self.selected_file_path = file_path
         print(f"Opening file: {file_path}")
 
         import voxograph.core as core
@@ -26,18 +25,25 @@ class EbookMixin:
             print(f"Error reading EPUB file '{file_path}': {e}")
             return
 
+        document_chapters = core.find_document_chapters_and_extract_texts(book, ai_enabled=ai_enabled)
+        good_chapters = core.find_good_chapters(document_chapters)
+        first_chapter = good_chapters[0] if good_chapters else None
+        if first_chapter is None:
+            wx.MessageBox("No readable chapters found in this EPUB.", "Warning", wx.OK | wx.ICON_WARNING)
+            return
+
+        # Only tear down the previous book's UI after the new EPUB loaded cleanly.
+        self.splitter.DestroyChildren()
+        self.chapters_panel = None
+
+        self.selected_file_path = file_path
         meta_title = book.get_metadata('DC', 'title')
         self.selected_book_title = meta_title[0][0] if meta_title else ''
         meta_creator = book.get_metadata('DC', 'creator')
         self.selected_book_author = meta_creator[0][0] if meta_creator else ''
         self.selected_book = book
-
-        self.document_chapters = core.find_document_chapters_and_extract_texts(book, ai_enabled=ai_enabled)
-        good_chapters = core.find_good_chapters(self.document_chapters)
-        self.selected_chapter = good_chapters[0] if good_chapters else None
-        if self.selected_chapter is None:
-            wx.MessageBox("No readable chapters found in this EPUB.", "Warning", wx.OK | wx.ICON_WARNING)
-            return
+        self.document_chapters = document_chapters
+        self.selected_chapter = first_chapter
 
         for chapter in self.document_chapters:
             chapter.short_name = (chapter.get_name()
@@ -49,24 +55,22 @@ class EbookMixin:
 
         cover = core.find_cover(book)
         if cover is not None:
-            pil_image = Image.open(io.BytesIO(cover.content))
-            wx_img = wx.EmptyImage(pil_image.size[0], pil_image.size[1])
-            wx_img.SetData(pil_image.convert("RGB").tobytes())
-            cover_h = 200
-            cover_w = int(cover_h * pil_image.size[0] / pil_image.size[1])
-            wx_img.Rescale(cover_w, cover_h)
-            self.cover_bitmap.SetBitmap(wx_img.ConvertToBitmap())
-            self.cover_bitmap.SetMaxSize((200, cover_h))
+            try:
+                pil_image = Image.open(io.BytesIO(cover.content))
+                if pil_image.size[0] > 0 and pil_image.size[1] > 0:
+                    wx_img = wx.Image(pil_image.size[0], pil_image.size[1])
+                    wx_img.SetData(pil_image.convert("RGB").tobytes())
+                    cover_h = 200
+                    cover_w = max(1, int(cover_h * pil_image.size[0] / pil_image.size[1]))
+                    wx_img.Rescale(cover_w, cover_h)
+                    self.cover_bitmap.SetBitmap(wx_img.ConvertToBitmap())
+                    self.cover_bitmap.SetMaxSize((200, cover_h))
+            except Exception as e:
+                print(f"Warning: could not render EPUB cover image: {e}")
 
         chapters_panel = self.create_chapters_table_panel(good_chapters)
-
-        if self.chapters_panel:
-            self.left_sizer.Replace(self.chapters_panel, chapters_panel)
-            self.chapters_panel.Destroy()
-            self.chapters_panel = chapters_panel
-        else:
-            self.left_sizer.Add(chapters_panel, 1, wx.ALL | wx.EXPAND, 5)
-            self.chapters_panel = chapters_panel
+        self.left_sizer.Add(chapters_panel, 1, wx.ALL | wx.EXPAND, 5)
+        self.chapters_panel = chapters_panel
 
         self.splitter_left.Layout()
         self.splitter_right.Layout()
@@ -75,7 +79,7 @@ class EbookMixin:
             self.right_panel.SetupScrolling(scroll_x=False, scroll_y=True)
 
         if self.selected_chapter:
-            self.text_area.SetValue(self.selected_chapter.extracted_text)
+            self.text_area.ChangeValue(self.selected_chapter.extracted_text)
             self.chapter_label.SetLabel(f'Edit / Preview content for section "{self.selected_chapter.short_name}":')
     def on_table_checked(self, event):
         self.document_chapters[event.GetIndex()].is_selected = True
@@ -85,7 +89,7 @@ class EbookMixin:
         chapter = self.document_chapters[event.GetIndex()]
         print('Selected', event.GetIndex(), chapter.short_name)
         self.selected_chapter = chapter
-        self.text_area.SetValue(chapter.extracted_text)
+        self.text_area.ChangeValue(chapter.extracted_text)
         self.chapter_label.SetLabel(f'Edit / Preview content for section "{chapter.short_name}":')
     def create_chapters_table_panel(self, good_chapters):
         panel = ScrolledPanel(self.splitter_left, -1, style=wx.TAB_TRAVERSAL | wx.SUNKEN_BORDER)

@@ -25,7 +25,7 @@ _SPOKEN_CHARS_PER_SEC = 12.5  # ~150 wpm * 5 chars / 60 s
 _AAC_ENCODE_RT_FACTOR = 50    # ffmpeg aac runs ~50x realtime
 
 # Silence (ms) inserted between synthesized chunks so the join does not sound
-# like one breathless run-on sentence. 400 ms is a natural short-pause beat.
+# like one breathless run-on sentence. 300 ms is a natural short-pause beat.
 CHUNK_SILENCE_MS = 300
 
 # Fix #10: use path relative to this file so it resolves consistently
@@ -183,8 +183,9 @@ _CLAUSE_BOUNDARY_RE = re.compile(r'(?<=[,;:])\s+')
 # Text cleaning — abbreviations and Roman numerals
 # ---------------------------------------------------------------------------
 
-# Fix #1: Street pattern MUST come before the generic Saint pattern so that
-# "St. James" → "Street James" does not accidentally fire first.
+# Fix #1: Saint-before-proper-noun pattern MUST come before the generic Street
+# pattern so "St. James" / "St. Louis" expand to "Saint James" / "Saint Louis",
+# while "Main St." / "5th St., Apt 2" expand to "Main Street" / "5th Street".
 ABBREVIATIONS = [
     # Titles
     (r'\bMrs\.', 'Missus'),
@@ -195,9 +196,9 @@ ABBREVIATIONS = [
     (r'\bProf\.', 'Professor'),
     (r'\bRev\.', 'Reverend'),
     (r'\bHon\.', 'Honorable'),
-    # Street before Saint so the lookahead fires first
-    (r'\bSt\.(?=\s+[A-Z])', 'Street'),
-    (r'\bSt\.', 'Saint'),
+    # Saint before a capitalized name; otherwise Street
+    (r'\bSt\.(?=\s+[A-Z])', 'Saint'),
+    (r'\bSt\.', 'Street'),
     # Military / professional ranks
     (r'\bGen\.', 'General'),
     (r'\bCol\.', 'Colonel'),
@@ -232,8 +233,8 @@ ABBREVIATIONS = [
     (r'\bCh\.', 'Chapter'),
     (r'\bfig\.', 'figure'),
     (r'\bFig\.', 'Figure'),
-    (r'\bp\.', 'page'),
-    (r'\bpp\.', 'pages'),
+    (r'\bp\.(?=\s*\d)', 'page'),
+    (r'\bpp\.(?=\s*\d)', 'pages'),
     # Addresses
     (r'\bAve\.', 'Avenue'),
     (r'\bBlvd\.', 'Boulevard'),
@@ -249,7 +250,7 @@ _ABBREV_PATTERNS = [(re.compile(pat), repl) for pat, repl in ABBREVIATIONS]
 # ensures only well-formed sequences match — e.g. "IIII" won't match because
 # there is no four-I combination in standard notation.
 _ROMAN_RE_SRC = (
-    r'M{0,4}'           # thousands: 0–4000
+    r'M{0,3}'              # thousands: 0–3000
     r'(?:CM|CD|D?C{0,3})'   # hundreds: 900, 400, 0–300, 500–800
     r'(?:XC|XL|L?X{0,3})'   # tens: 90, 40, 0–30, 50–80
     r'(?:IX|IV|V?I{0,3})'   # ones: 9, 4, 0–3, 5–8
@@ -322,15 +323,18 @@ _GEMINI_REQUEST_TIMEOUT_SECS = 180
 _GEMINI_REQUEST_TIMEOUT_MS = _GEMINI_REQUEST_TIMEOUT_SECS * 1000
 
 # Ordered list of Gemini models to try sequentially until one succeeds.
-# Newer models first; the first available/working model will be used.
+# Newer free-tier-capable fast models first; the first available/working model
+# will be used. Verified against live v1beta/models.
 GEMINI_MODELS = (
+    "gemini-helium",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-3-flash",
+    "gemini-3-flash-preview",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 )

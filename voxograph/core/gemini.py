@@ -7,9 +7,6 @@ dispatch, retry/fallback, and the phonetic rewrite pipeline live in
 """
 
 
-from google import genai
-from google.genai import types
-
 from .constants import (
     GEMINI_MODELS,
     _AI_MAX_OUTPUT_TOKENS,
@@ -17,8 +14,16 @@ from .constants import (
 )
 
 
+def _import_genai():
+    """Import google-genai lazily so non-Gemini paths stay usable without it."""
+    from google import genai
+    from google.genai import types
+    return genai, types
+
+
 def _ai_generate_config():
     """Build the generation config shared by every Gemini call."""
+    _genai, types = _import_genai()
     return types.GenerateContentConfig(
         max_output_tokens=_AI_MAX_OUTPUT_TOKENS,
         # These calls declare no tools, so AFC has nothing to execute. Without
@@ -53,6 +58,7 @@ def _ai_generate_config():
 def _gemini_client(api_key):
     """Build a Gemini client whose HTTP requests time out after
     _GEMINI_REQUEST_TIMEOUT_SECS seconds."""
+    genai, types = _import_genai()
     return genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(timeout=_GEMINI_REQUEST_TIMEOUT_MS),
@@ -67,8 +73,15 @@ def gemini_models_for():
 def _gemini_generate(api_key, model, contents):
     """One non-streaming Gemini text-generation call."""
     client = _gemini_client(api_key)
-    return client.models.generate_content(
+    response = client.models.generate_content(
         model=model,
         contents=contents,
         config=_ai_generate_config(),
     )
+    candidates = getattr(response, 'candidates', None) or []
+    if candidates:
+        finish_reason = str(getattr(candidates[0], 'finish_reason', '') or '')
+        if 'MAX_TOKENS' in finish_reason.upper():
+            raise RuntimeError(
+                f'Gemini model {model} hit max_output_tokens and truncated the response.')
+    return response

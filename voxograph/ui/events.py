@@ -12,5 +12,6 @@ EVENTS = {
     'CORE_AI_REWRITE': NewEvent(),
     'CORE_AI_RETRY_EXHAUSTED': NewEvent(),
     'CORE_ERROR': NewEvent(),
+    'CORE_CANCELLED': NewEvent(),
     'CORE_FINISHED': NewEvent()
 }

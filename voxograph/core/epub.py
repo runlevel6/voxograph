@@ -38,7 +38,8 @@ def find_cover(book):
             return item
 
     for meta in book.get_metadata('OPF', 'cover'):
-        if is_image(item := book.get_item_with_id(meta[1]['content'])):
+        content_id = meta[1].get('content') if isinstance(meta[1], dict) else None
+        if content_id and is_image(item := book.get_item_with_id(content_id)):
             return item
 
     if is_image(item := book.get_item_with_id('cover')):
@@ -88,8 +89,10 @@ def find_document_chapters_and_extract_texts(book, ai_enabled=False):
             if not text:
                 continue
             # fix #2: only append a period when the sentence doesn't already
-            # end with terminal punctuation (., ?, !)
-            if text[-1] not in '.?!':
+            # end with terminal punctuation (., ?, !, …), ignoring trailing
+            # closing quotes or brackets (e.g. 'He said, "Hello!"').
+            stripped_tail = text.rstrip('"\'\u201d\u2019)]')
+            if not stripped_tail or stripped_tail[-1] not in '.?!\u2026':
                 text += '.'
             chapter.extracted_text += text + '\n'
 

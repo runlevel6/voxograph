@@ -6,9 +6,10 @@ from voxograph.voices import voices, available_voices_str
 
 
 def cli_main():
-    voices_str = ', '.join(voices)
+    all_voice_names = [v for lang_voices in voices.values() for v in lang_voices]
+    voices_str = ', '.join(all_voice_names)
     epilog = ('example:\n' +
-              '  voxograph book.epub -l en-us -v af_sky\n\n' +
+              '  voxograph book.epub -v af_sky\n\n' +
               'to run GUI just run:\n'
               '  voxograph-ui\n\n' +
               'available voices:\n' +

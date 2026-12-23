@@ -17,8 +17,9 @@ class CoreEventsMixin:
     def on_core_chapter_finished(self, event):
         self.set_table_chapter_status(event.chapter_index, "✅ Done")   
     def on_core_progress(self, event):
-        self.progress_bar.SetValue(event.stats.progress)
-        self.progress_bar_label.SetLabel(f"Synthesis Progress: {event.stats.progress}%")
+        progress = max(0, min(100, int(event.stats.progress)))
+        self.progress_bar.SetValue(progress)
+        self.progress_bar_label.SetLabel(f"Synthesis Progress: {progress}%")
         self.eta_label.SetLabel(f"Estimated Time Remaining: {event.stats.eta}")
         self.synth_panel.Layout()
     def on_core_ai_rewrite(self, event):
@@ -47,19 +48,30 @@ class CoreEventsMixin:
         )
         if answer == wx.CANCEL and self.synthesis_in_progress:
             self.cancel_current_synthesis()
+    def _reset_synthesis_ui(self):
+        """Restore all controls after synthesis finishes, fails, or is cancelled."""
+        self.synthesis_in_progress = False
+        self.cancel_button.Hide()
+        self.cancel_button.SetLabel("⛔ Cancel Synthesis")
+        self.cancel_button.Enable()
+        self.start_button.Enable()
+        if getattr(self, 'params_panel', None):
+            self.params_panel.Enable()
+        if getattr(self, 'table', None):
+            self.table.EnableCheckBoxes(True)
+        self._relayout_right_panel()
     def on_core_error(self, event):
         msg = getattr(event, 'message', 'Unknown error.')
         # A fatal core error can return before CORE_FINISHED, so restore the
         # controls here to avoid leaving the UI stuck in "synthesis running".
-        self.synthesis_in_progress = False
-        self.cancel_button.Hide()
-        self.start_button.Enable()
-        self._relayout_right_panel()
+        self._reset_synthesis_ui()
         wx.MessageBox(msg, "Synthesis Error", wx.OK | wx.ICON_ERROR)
+    def on_core_cancelled(self, event):
+        self._reset_synthesis_ui()
+        if getattr(self, 'progress_bar_label', None):
+            self.progress_bar_label.SetLabel("Synthesis Cancelled")
+            self.synth_panel.Layout()
     def on_core_finished(self, event):
-        self.synthesis_in_progress = False
-        self.cancel_button.Hide()
-        self.start_button.Enable()
-        self._relayout_right_panel()
+        self._reset_synthesis_ui()
         self.save_current_settings()
         self.open_folder_with_explorer(self.output_folder_text_ctrl.GetValue())

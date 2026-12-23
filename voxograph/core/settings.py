@@ -41,8 +41,10 @@ def load_settings():
     try:
         with open(CONFIG_FILE, 'r') as f:
             settings = json.load(f)
-            if 'output_folder' in settings:
+            if settings.get('output_folder'):
                 settings['output_folder'] = str(Path(settings['output_folder']))
+            else:
+                settings.pop('output_folder', None)
             settings.setdefault('gemini_api_key', '')
             # The GUI only exposes the single Gemini sentinel now; an older
             # config may still hold a concrete model name (e.g.
@@ -111,8 +113,11 @@ def save_settings(output_folder, voice, speed=1.0, gemini_api_key='', gemini_mod
     }
     _clamp_turbo_settings(settings)
     try:
-        with open(CONFIG_FILE, 'w') as f:
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = CONFIG_FILE.with_suffix('.json.tmp')
+        with open(tmp_path, 'w') as f:
             json.dump(settings, f, indent=4)
+        tmp_path.replace(CONFIG_FILE)
         print(f"Settings saved to {CONFIG_FILE}.")
-    except IOError as e:
+    except OSError as e:
         print(f"Error saving settings to {CONFIG_FILE}: {e}")

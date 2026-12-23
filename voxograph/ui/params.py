@@ -6,6 +6,7 @@ import wx
 from voxograph.core import (
     DEFAULT_VOICE,
     ai_provider_for_model,
+    clear_exhausted_models,
 )
 from voxograph.core.constants import (
     AI_MODEL_CHOICES, AI_PROVIDER_DEEPSEEK, AI_PROVIDER_GEMINI,
@@ -81,18 +82,24 @@ class ParamsMixin:
         compute_radio_panel = wx.Panel(panel)
         cpu_radio = wx.RadioButton(compute_radio_panel, label="CPU", style=wx.RB_GROUP)
         cuda_radio = wx.RadioButton(compute_radio_panel, label="CUDA")
-        if torch.cuda.is_available():
+        cuda_available = torch.cuda.is_available()
+        saved_device = self.settings.get('chatterbox_device', 'cuda' if cuda_available else 'cpu')
+        if not cuda_available:
+            cuda_radio.Disable()
+        if cuda_available and saved_device == 'cuda':
             cuda_radio.SetValue(True)
+            torch.set_default_device('cuda')
         else:
             cpu_radio.SetValue(True)
+            torch.set_default_device('cpu')
         sizer.Add(compute_label, pos=(1, 0), flag=wx.ALL, border=border)
         sizer.Add(compute_radio_panel, pos=(1, 1), flag=wx.ALL, border=border)
         compute_radio_panel_sizer = wx.BoxSizer(wx.HORIZONTAL)
         compute_radio_panel.SetSizer(compute_radio_panel_sizer)
         compute_radio_panel_sizer.Add(cpu_radio, 0, wx.ALL, 5)
         compute_radio_panel_sizer.Add(cuda_radio, 0, wx.ALL, 5)
-        cpu_radio.Bind(wx.EVT_RADIOBUTTON, lambda event: torch.set_default_device('cpu'))
-        cuda_radio.Bind(wx.EVT_RADIOBUTTON, lambda event: torch.set_default_device('cuda'))
+        cpu_radio.Bind(wx.EVT_RADIOBUTTON, lambda event: self._on_compute_device_changed('cpu'))
+        cuda_radio.Bind(wx.EVT_RADIOBUTTON, lambda event: self._on_compute_device_changed('cuda'))
         self.cpu_radio = cpu_radio
         self.cuda_radio = cuda_radio
         self.compute_label = compute_label
@@ -106,11 +113,13 @@ class ParamsMixin:
         voice_label = wx.StaticText(panel, label="Voice:")
         default_voice_from_settings = self.settings.get('voice', DEFAULT_VOICE)
         initial_voice_display = next(
-            (fv for fv in flag_and_voice_list if fv.endswith(default_voice_from_settings)),
+            (fv for fv in flag_and_voice_list if fv.split(' ', 1)[-1] == default_voice_from_settings),
             flag_and_voice_list[0] if flag_and_voice_list else ''
         )
         self.selected_voice = initial_voice_display
-        voice_dropdown = wx.ComboBox(panel, choices=flag_and_voice_list, value=initial_voice_display)
+        voice_dropdown = wx.ComboBox(
+            panel, choices=flag_and_voice_list, value=initial_voice_display,
+            style=wx.CB_READONLY)
         voice_dropdown.Bind(wx.EVT_COMBOBOX, self.on_select_voice)
         sizer.Add(voice_label, pos=(2, 0), flag=wx.ALL, border=border)
         sizer.Add(voice_dropdown, pos=(2, 1), flag=wx.ALL, border=border)
@@ -146,7 +155,6 @@ class ParamsMixin:
         self.selected_ref_audio = stored_ref_audio
         ref_audio_label = wx.StaticText(panel, label="Reference Audio:")
         ref_audio_text_input = wx.TextCtrl(panel, value=stored_ref_audio, style=wx.TE_READONLY)
-        ref_audio_text_input.Bind(wx.EVT_TEXT, self.on_select_ref_audio)
         ref_audio_button = wx.Button(panel, label="📂 Select")
         ref_audio_button.Bind(wx.EVT_BUTTON, self.open_ref_audio_dialog)
         clear_ref_audio_button = wx.Button(panel, label="✕ Clear")
@@ -176,8 +184,14 @@ class ParamsMixin:
 
         # Kokoro-only: playback rate of the generated audio.
         speed_label = wx.StaticText(panel, label="Speed:")
-        speed_text_input = wx.TextCtrl(panel, value=str(self.settings.get('speed', 1.0)))
-        self.selected_speed = float(speed_text_input.GetValue())
+        try:
+            initial_speed = float(self.settings.get('speed', 1.0))
+            if initial_speed <= 0:
+                initial_speed = 1.0
+        except (TypeError, ValueError):
+            initial_speed = 1.0
+        speed_text_input = wx.TextCtrl(panel, value=str(initial_speed))
+        self.selected_speed = initial_speed
         speed_text_input.Bind(wx.EVT_TEXT, self.on_select_speed)
         self.speed_label = speed_label
         self.speed_text_input = speed_text_input
@@ -400,6 +414,12 @@ class ParamsMixin:
         self.save_current_settings()
     def _ai_key_label(self, provider):
         return "DeepSeek API Key:" if provider == AI_PROVIDER_DEEPSEEK else "Gemini API Key:"
+    def _on_compute_device_changed(self, device):
+        if device == 'cuda' and torch.cuda.is_available():
+            torch.set_default_device('cuda')
+        else:
+            torch.set_default_device('cpu')
+        self.save_current_settings()
     def _sync_ai_provider(self):
         """Swap the key field when the selected model belongs to another provider."""
         provider = ai_provider_for_model(self.ai_model_dropdown.GetValue())
@@ -408,12 +428,13 @@ class ParamsMixin:
             return
         self._ai_keys[self._ai_provider_loaded] = self.ai_api_key_text_ctrl.GetValue()
         self._ai_provider_loaded = provider
-        self.ai_api_key_text_ctrl.SetValue(self._ai_keys.get(provider, ''))
+        self.ai_api_key_text_ctrl.ChangeValue(self._ai_keys.get(provider, ''))
         self.ai_api_key_label.SetLabel(self._ai_key_label(provider))
         self.params_panel.Layout()
     def on_ai_api_key_changed(self, event):
         if hasattr(self, '_ai_keys'):
             self._ai_keys[self._ai_provider_loaded] = self.ai_api_key_text_ctrl.GetValue()
+        clear_exhausted_models()
         self.save_current_settings()
     def on_ai_model_changed(self, event):
         self._sync_ai_provider()

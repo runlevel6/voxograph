@@ -55,9 +55,13 @@ def _write_sample_index(index, settings=None):
     path = voice_samples_dir(settings) / VOICE_SAMPLE_INDEX
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix('.json.tmp')
-    with open(tmp, 'w') as f:
-        json.dump(index, f, indent=2)
-    tmp.replace(path)
+    try:
+        with open(tmp, 'w') as f:
+            json.dump(index, f, indent=2)
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def voice_sample_info(voice, settings=None):
@@ -122,8 +126,12 @@ def generate_voice_sample(voice, speed=1.0, overwrite=False, stop_event=None,
     path = voice_sample_path(voice, settings)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix('.wav.tmp')
-    soundfile.write(tmp, audio, sample_rate, format='WAV', subtype='PCM_16')
-    tmp.replace(path)
+    try:
+        soundfile.write(tmp, audio, sample_rate, format='WAV', subtype='PCM_16')
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
     index = _read_sample_index(settings)
     index['text_version'] = VOICE_SAMPLE_TEXT_VERSION

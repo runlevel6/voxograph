@@ -15,6 +15,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 
 _nlp = None
+_espeak_configured = False
 
 
 def get_nlp():
@@ -35,6 +36,9 @@ def load_spacy():
 
 def set_espeak_library():
     """Find and register the espeak-ng library path."""
+    global _espeak_configured
+    if _espeak_configured:
+        return
     try:
         if os.environ.get('ESPEAK_LIBRARY'):
             library = os.environ['ESPEAK_LIBRARY']
@@ -48,15 +52,26 @@ def set_espeak_library():
             except (subprocess.CalledProcessError, FileNotFoundError) as e:
                 raise RuntimeError("Cannot locate Homebrew Cellar. Is 'brew' installed and in PATH?") from e
         elif platform.system() == 'Linux':
-            library = glob('/usr/lib/*/libespeak-ng*')[0]
+            candidates = (
+                glob('/usr/lib/*/libespeak-ng.so*')
+                + glob('/usr/lib/libespeak-ng.so*')
+                + glob('/usr/lib64/libespeak-ng.so*')
+            )
+            if not candidates:
+                raise RuntimeError("No libespeak-ng.so found in /usr/lib*")
+            library = sorted(candidates, key=len)[0]
         elif platform.system() == 'Windows':
-            library = 'C:\\Program Files*\\eSpeak NG\\libespeak-ng.dll'
+            candidates = glob('C:\\Program Files*\\eSpeak NG\\libespeak-ng.dll')
+            if not candidates:
+                raise RuntimeError("No libespeak-ng.dll found in Program Files")
+            library = candidates[0]
         else:
             print('Unsupported OS, please set the espeak library path manually')
             return
         print('Using espeak library:', library)
         from phonemizer.backend.espeak.wrapper import EspeakWrapper
         EspeakWrapper.set_library(library)
+        _espeak_configured = True
     except Exception:
         traceback.print_exc()
         print("Error finding espeak-ng library:")

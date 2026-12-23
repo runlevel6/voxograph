@@ -1,6 +1,7 @@
 """voxograph.core.utils - Small shared helpers (clamping, fades, time formatting)."""
 
 
+import math
 import numpy as np
 from string import Formatter
 
@@ -10,19 +11,32 @@ from .constants import sample_rate
 def _clamp_unit_float(value, default):
     """Coerce `value` to a float in [0, 1], falling back to `default`."""
     try:
-        return min(1.0, max(0.0, float(value)))
+        num = float(value)
+        if not math.isfinite(num):
+            return float(default)
+        return min(1.0, max(0.0, num))
     except (TypeError, ValueError):
         return float(default)
+
+
 def _clamp_float(value, low, high, default):
     """Coerce `value` to a float within [low, high], falling back to `default`."""
     try:
-        return min(float(high), max(float(low), float(value)))
+        num = float(value)
+        if not math.isfinite(num):
+            return float(default)
+        return min(float(high), max(float(low), num))
     except (TypeError, ValueError):
         return float(default)
+
+
 def _clamp_int(value, low, high, default):
     """Coerce `value` to an int within [low, high], falling back to `default`."""
     try:
-        return min(int(high), max(int(low), int(round(float(value)))))
+        num = float(value)
+        if not math.isfinite(num):
+            return int(default)
+        return min(int(high), max(int(low), int(round(num))))
     except (TypeError, ValueError):
         return int(default)
 def _apply_fade(audio, fade_ms=5.0):
@@ -104,7 +118,7 @@ def _insert_silence_between(segments, silence_ms):
         out.append(seg)
     return out
 def strfdelta(tdelta, fmt='{D:02}d {H:02}h {M:02}m {S:02}s'):
-    remainder = int(tdelta)
+    remainder = max(0, int(tdelta))
     f = Formatter()
     desired_fields = [field_tuple[1] for field_tuple in f.parse(fmt)]
     possible_fields = ('W', 'D', 'H', 'M', 'S')

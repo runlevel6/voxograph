@@ -363,8 +363,11 @@ def gen_audio_segments_chatterbox(bridge, text, stats=None, max_chunks=None,
                 elapsed = max(time.time() - started, 1e-6)
                 stats.chars_per_sec = max(1.0, processed / elapsed)
                 tts_share = getattr(stats, 'tts_progress_share', 1.0)
-                stats.progress = int(stats.processed_chars / stats.total_chars * tts_share * 100)
-                remaining_tts = (stats.total_chars - stats.processed_chars) / stats.chars_per_sec
+                ratio = (min(stats.processed_chars / stats.total_chars, 1.0)
+                         if stats.total_chars > 0 else 1.0)
+                stats.progress = min(100, max(0, int(ratio * tts_share * 100)))
+                remaining_chars = max(0, stats.total_chars - stats.processed_chars)
+                remaining_tts = remaining_chars / stats.chars_per_sec
                 remaining_encode = getattr(stats, 'estimated_encode_secs', 0)
                 stats.eta = strfdelta(remaining_tts + remaining_encode)
                 if post_event:

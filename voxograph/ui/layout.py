@@ -43,7 +43,13 @@ class LayoutMixin:
         self.text_area = wx.TextCtrl(self.center_panel, style=wx.TE_MULTILINE, size=(int(self.window_width * 0.4), -1))
         font = wx.Font(14, wx.MODERN, wx.NORMAL, wx.NORMAL)
         self.text_area.SetFont(font)
-        self.text_area.Bind(wx.EVT_TEXT, lambda event: setattr(self.selected_chapter, 'extracted_text', self.text_area.GetValue()))
+        self.text_area.Bind(
+            wx.EVT_TEXT,
+            lambda event: (
+                setattr(self.selected_chapter, 'extracted_text', self.text_area.GetValue())
+                if self.selected_chapter is not None else None
+            ),
+        )
 
         self.chapter_label = wx.StaticText(
             self.center_panel, label=f'Edit / Preview content for section "{self.selected_chapter.short_name}":')

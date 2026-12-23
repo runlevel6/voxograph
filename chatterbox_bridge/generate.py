@@ -50,7 +50,9 @@ CHATTERBOX_MODELS = ('multilingual', 'turbo')
 
 
 def _to_numpy(wav):
-    if hasattr(wav, "cpu"):
+    if hasattr(wav, "detach"):
+        wav = wav.detach().cpu().numpy()
+    elif hasattr(wav, "cpu"):
         wav = wav.cpu().numpy()
     return np.asarray(wav).flatten().astype(np.float32)
 
@@ -128,12 +130,31 @@ def _generate_request(data):
     if audio_prompt_path:
         kwargs["audio_prompt_path"] = audio_prompt_path
 
-    wav = model.generate(text, **kwargs)
+    # Capture Turbo's emitted speech-token count by temporarily wrapping
+    # t3.inference_turbo (restored in finally so --serve never stacks wrappers).
+    speech_token_count = None
+    if model_kind == "turbo":
+        original_inference = model.t3.inference_turbo
+
+        def _wrapped_inference(t3_cond, text_tokens, **inf_kwargs):
+            nonlocal speech_token_count
+            tokens = original_inference(t3_cond, text_tokens, **inf_kwargs)
+            # Filter same as model.generate does: keep tokens < 6561
+            speech_token_count = int((tokens < 6561).sum().item())
+            return tokens
+
+        model.t3.inference_turbo = _wrapped_inference
+        try:
+            wav = model.generate(text, **kwargs)
+        finally:
+            model.t3.inference_turbo = original_inference
+    else:
+        wav = model.generate(text, **kwargs)
     wav = _to_numpy(wav)
 
     sf.write(output_path, wav, model.sr)
 
-    return {
+    result = {
         "success": True,
         "sample_rate": int(model.sr),
         "output_path": output_path,
@@ -146,6 +167,9 @@ def _generate_request(data):
         "turbo_top_k": top_k,
         "turbo_repetition_penalty": repetition_penalty,
     }
+    if speech_token_count is not None:
+        result["speech_token_count"] = speech_token_count
+    return result
 
 
 def _emit(result):
