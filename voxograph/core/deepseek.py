@@ -105,7 +105,8 @@ def _deepseek_generate(api_key, model, contents):
     message = choices[0].get('message') or {}
     finish_reason = choices[0].get('finish_reason')
     if finish_reason == 'length':
-        raise RuntimeError(
+        from .ai import AITruncatedError
+        raise AITruncatedError(
             'DeepSeek response hit the max_tokens limit and was truncated.')
     text = (message.get('content') or '').strip()
     if not text:

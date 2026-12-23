@@ -24,6 +24,8 @@ import sys
 _REAL_STDOUT = sys.stdout
 sys.stdout = sys.stderr
 
+import ctypes
+import gc
 import json
 import os
 import traceback
@@ -41,12 +43,46 @@ torch.set_num_threads(4)
 MODEL = None
 # Which Chatterbox family member is currently loaded: 'multilingual' or 'turbo'.
 MODEL_KIND = None
+# Cache key for prepared voice conditionals so --serve does not reload,
+# resample, and re-embed the exact same reference WAV on every chunk.
+_CONDS_KEY = None
+
+# Run periodic host/CUDA memory cleanup in --serve mode to prevent glibc arena
+# fragmentation and unused allocator cache growth across multi-hour books.
+_MEM_TRIM_INTERVAL = 25
+_LIBC = None
 
 # Supported Chatterbox models. Both clone a voice from a reference WAV; they
 # differ in speed/size (Turbo is ~350M, English-only) and in the controls they
 # honor (Turbo has no CFG/exaggeration; it adds native paralinguistic tags like
 # [laugh] and [cough]).
 CHATTERBOX_MODELS = ('multilingual', 'turbo')
+
+
+def _trim_memory():
+    """Release unreferenced Python objects, fragmented glibc arenas, and unused CUDA cache."""
+    global _LIBC
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    try:
+        if _LIBC is None:
+            _LIBC = ctypes.CDLL("libc.so.6")
+        _LIBC.malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _conditionals_key(device, model_kind, audio_prompt_path, exaggeration):
+    """Build a cache key for prepared speaker conditionals."""
+    if not audio_prompt_path:
+        return None
+    try:
+        st = os.stat(audio_prompt_path)
+        file_sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        file_sig = None
+    return (device, model_kind, audio_prompt_path, file_sig, exaggeration)
 
 
 def _to_numpy(wav):
@@ -57,8 +93,33 @@ def _to_numpy(wav):
     return np.asarray(wav).flatten().astype(np.float32)
 
 
+def _harden_watermarker(model):
+    """Prevent PerthNet's CPU Conv1d watermarker from leaking host RAM.
+
+    ChatterboxTurboTTS.generate() omits torch.inference_mode(), so PerthNet's
+    encoder runs with autograd enabled and leaks ~20+ MB of CPU RAM per chunk
+    (~50 GB over a full book). Even with inference_mode(), oneDNN caches a
+    Conv1d primitive per unique chunk spectrogram length; disabling mkldnn
+    specifically around apply_watermark keeps RSS flat across thousands of
+    variable-length chunks without affecting GPU or CPU TTS kernels.
+    """
+    wm = getattr(model, "watermarker", None)
+    if wm is None or getattr(wm, "_voxograph_hardened", False):
+        return
+    perth_net = getattr(wm, "perth_net", None)
+    if perth_net is not None and hasattr(perth_net, "eval"):
+        perth_net.eval()
+    orig_apply = getattr(wm, "apply_watermark", None)
+    if callable(orig_apply):
+        def _safe_apply_watermark(*args, **kwargs):
+            with torch.inference_mode(), torch.backends.mkldnn.flags(enabled=False):
+                return orig_apply(*args, **kwargs)
+        wm.apply_watermark = _safe_apply_watermark
+    wm._voxograph_hardened = True
+
+
 def _get_model(device, t3_model, model_kind):
-    global MODEL, MODEL_KIND
+    global MODEL, MODEL_KIND, _CONDS_KEY
     if MODEL is None or MODEL_KIND != model_kind:
         if model_kind == 'turbo':
             from chatterbox.tts_turbo import ChatterboxTurboTTS
@@ -67,7 +128,9 @@ def _get_model(device, t3_model, model_kind):
             MODEL = ChatterboxMultilingualTTS.from_pretrained(
                 device=device, t3_model=t3_model
             )
+        _harden_watermarker(MODEL)
         MODEL_KIND = model_kind
+        _CONDS_KEY = None
     return MODEL
 
 
@@ -109,6 +172,7 @@ def _generate_request(data):
 
     os.makedirs(os.path.dirname(output_path) if os.path.dirname(output_path) else ".", exist_ok=True)
 
+    global _CONDS_KEY
     model = _get_model(device, t3_model, model_kind)
 
     if model_kind == "turbo":
@@ -127,29 +191,44 @@ def _generate_request(data):
             "exaggeration": exaggeration,
             "cfg_weight": cfg_weight,
         }
-    if audio_prompt_path:
+
+    # Only pass audio_prompt_path when the reference clip (or exaggeration) has
+    # changed; otherwise reuse model.conds instead of re-loading, resampling,
+    # and re-embedding the same WAV on every chunk.
+    conds_key = _conditionals_key(device, model_kind, audio_prompt_path, exaggeration)
+    recomputing_conds = bool(
+        audio_prompt_path
+        and (conds_key != _CONDS_KEY or getattr(model, "conds", None) is None)
+    )
+    if recomputing_conds:
         kwargs["audio_prompt_path"] = audio_prompt_path
 
     # Capture Turbo's emitted speech-token count by temporarily wrapping
     # t3.inference_turbo (restored in finally so --serve never stacks wrappers).
+    # Run the entire generate() call inside torch.inference_mode(): upstream
+    # ChatterboxTurboTTS.generate() omits it, causing prepare_conditionals() and
+    # PerthNet watermarking to build autograd graphs and leak ~20+ MB/chunk.
     speech_token_count = None
-    if model_kind == "turbo":
-        original_inference = model.t3.inference_turbo
+    with torch.inference_mode():
+        if model_kind == "turbo":
+            original_inference = model.t3.inference_turbo
 
-        def _wrapped_inference(t3_cond, text_tokens, **inf_kwargs):
-            nonlocal speech_token_count
-            tokens = original_inference(t3_cond, text_tokens, **inf_kwargs)
-            # Filter same as model.generate does: keep tokens < 6561
-            speech_token_count = int((tokens < 6561).sum().item())
-            return tokens
+            def _wrapped_inference(t3_cond, text_tokens, **inf_kwargs):
+                nonlocal speech_token_count
+                tokens = original_inference(t3_cond, text_tokens, **inf_kwargs)
+                # Filter same as model.generate does: keep tokens < 6561
+                speech_token_count = int((tokens < 6561).sum().item())
+                return tokens
 
-        model.t3.inference_turbo = _wrapped_inference
-        try:
+            model.t3.inference_turbo = _wrapped_inference
+            try:
+                wav = model.generate(text, **kwargs)
+            finally:
+                model.t3.inference_turbo = original_inference
+        else:
             wav = model.generate(text, **kwargs)
-        finally:
-            model.t3.inference_turbo = original_inference
-    else:
-        wav = model.generate(text, **kwargs)
+    if recomputing_conds and getattr(model, "conds", None) is not None:
+        _CONDS_KEY = conds_key
     wav = _to_numpy(wav)
 
     sf.write(output_path, wav, model.sr)
@@ -201,6 +280,7 @@ def serve():
     A failed request is reported as {"success": false, ...} and the loop
     keeps going, so one bad chunk cannot take down a whole book synthesis.
     """
+    completed = 0
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -215,6 +295,9 @@ def serve():
                 "traceback": traceback.format_exc(),
             }
         _emit(result)
+        completed += 1
+        if completed % _MEM_TRIM_INTERVAL == 0:
+            _trim_memory()
 
 
 if __name__ == "__main__":

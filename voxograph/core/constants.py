@@ -277,10 +277,11 @@ _ROMAN_KEYWORD_RE = re.compile(
 # Gemini AI rewriting
 # ---------------------------------------------------------------------------
 
-# Explicitly request the largest output budget Gemini accepts, overriding the
-# SDK/model default, so long phonetic rewrites are never silently truncated.
+# Explicitly request the largest output budget Gemini accepts (65,536 across
+# all current models in GEMINI_MODELS), overriding any smaller SDK/model
+# default, so long phonetic rewrites are never silently truncated.
 # Applied as GenerateContentConfig(max_output_tokens=...) on every API call.
-_AI_MAX_OUTPUT_TOKENS = 20000
+_AI_MAX_OUTPUT_TOKENS = 65536
 
 # Backoff schedule requested: retry after 1 minute, then 2, then 3, then 4
 # (each pause is the previous pause + 1 minute). That's 4 retries (5 total
@@ -374,7 +375,7 @@ DEEPSEEK_API_BASE = os.environ.get(
 DEEPSEEK_CHAT_COMPLETIONS_URL = DEEPSEEK_API_BASE + '/chat/completions'
 
 # DeepSeek V4.1 Flash allows up to 384K output tokens. The app's rewrite
-# requests are <=15K input tokens, so this keeps the rewritten text well
+# requests are <=9K input tokens, so this keeps the rewritten text well
 # inside the response budget while avoiding an unbounded default.
 _DEEPSEEK_MAX_OUTPUT_TOKENS = 20_000
 _DEEPSEEK_REQUEST_TIMEOUT_SECS = _GEMINI_REQUEST_TIMEOUT_SECS
@@ -487,12 +488,20 @@ _CHATTERBOX_TAG_RULES = (
     "a tag before the very first word of the supplied text."
 )
 
-# Rough char-to-token ratio used to size Gemini requests for the
-# phonetic rewriter. ~4 chars/token is a defensible average for English
-# prose, so 15K tokens ~= 60K characters of payload per request.
-_AI_REWRITE_MAX_TOKENS = 15_000
+# Rough char-to-token ratio used to size AI requests for the phonetic
+# rewriter. ~4 chars/token is a defensible average for English prose, so
+# 9K tokens ~= 36K characters of payload per request — well inside the
+# output budget even after phonetic respelling and Chatterbox Turbo tags.
+_AI_REWRITE_MAX_TOKENS = 9_000
 _AI_REWRITE_CHARS_PER_TOKEN = 4
 _AI_REWRITE_MAX_CHARS = _AI_REWRITE_MAX_TOKENS * _AI_REWRITE_CHARS_PER_TOKEN
+
+# When an AI response still hits max_output_tokens, the chunk is halved and
+# retried rather than waiting 60s and retrying the same oversized request.
+# Stop splitting once a piece is this short or after _AI_TRUNCATION_MAX_SPLITS
+# halvings.
+_AI_TRUNCATION_MIN_SPLIT_CHARS = 1_000
+_AI_TRUNCATION_MAX_SPLITS = 4
 
 # Break priority used when a stretch of text is too long for one request:
 # end of a nearby paragraph -> end of sentence (.?!) -> clause (,;:) -> word.

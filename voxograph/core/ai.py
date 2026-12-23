@@ -19,6 +19,7 @@ from .constants import (
     _AI_CLAUSE_BREAK_RE, _AI_MIN_AGGREGATE_CHARS, _AI_MIN_AGGREGATE_TOKENS,
     _AI_MIN_PREFIX_CHARS, _AI_PARAGRAPH_BREAK_RE, _AI_PART_JOIN,
     _AI_PART_MARKER, _AI_REWRITE_MAX_CHARS, _AI_SENTENCE_BREAK_RE,
+    _AI_TRUNCATION_MAX_SPLITS, _AI_TRUNCATION_MIN_SPLIT_CHARS,
     _CHATTERBOX_PHONETIC_RULES, _CHATTERBOX_TAG_RULES,
     _DAILY_QUOTA_ERROR_MARKERS, _GEMINI_REQUEST_TIMEOUT_SECS,
     _GEMINI_RETRY_DELAYS_SECS, _NON_RETRYABLE_ERROR_MARKERS,
@@ -102,6 +103,14 @@ class AITimeoutError(RuntimeError):
 
     The message carries no non-retryable marker, so the model-fallback loop
     treats it as transient and moves straight on to the next model."""
+
+
+class AITruncatedError(RuntimeError):
+    """The AI model hit its output token limit and truncated the response.
+
+    Retrying the exact same request on the same or another model wastes time,
+    so the fallback/retry wrappers propagate this immediately and let the
+    rewrite pipeline split the chunk and retry smaller pieces."""
 
 
 # Historical name kept so existing imports keep working.
@@ -246,6 +255,8 @@ def _try_gemini_models(func, *args, stop_event=None, post_event=None, models=Non
             try:
                 return _call_gemini_with_timeout(func, model, *args,
                                                  stop_event=stop_event, label=model, **kwargs)
+            except AITruncatedError:
+                raise
             except AITimeoutError as e:
                 last_exc = e
                 failed_models += 1
@@ -295,6 +306,8 @@ def _try_gemini_models(func, *args, stop_event=None, post_event=None, models=Non
                 try:
                     return _call_gemini_with_timeout(func, model, *args,
                                                      stop_event=stop_event, label=model, **kwargs)
+                except AITruncatedError:
+                    raise
                 except Exception as retry_exc:
                     last_exc = retry_exc
                     if stop_event and stop_event.is_set():
@@ -385,6 +398,8 @@ def _is_model_not_found_error(exc) -> bool:
 
 
 def _is_retryable_gemini_error(exc) -> bool:
+    if isinstance(exc, AITruncatedError):
+        return False
     if isinstance(exc, DeepSeekAPIError):
         return exc.status_code not in _DEEPSEEK_NON_RETRYABLE_STATUS
     msg = str(exc)
@@ -428,6 +443,8 @@ def _call_gemini_with_retry(func, *args, stop_event=None, post_event=None, **kwa
             print(f'\033[96m[AI] Retry attempt {attempt}/{total_attempts - 1}\033[0m')
         try:
             return _call_gemini_with_timeout(func, *args, stop_event=stop_event, **kwargs)
+        except AITruncatedError:
+            raise
         except Exception as e:
             last_exc = e
             if _is_daily_quota_error(e):
@@ -737,7 +754,7 @@ def correct_phonetics_ai(text, api_key, model='gemini-flash',
     rewrite text for TTS-friendly pronunciation.
 
     For long inputs the text is split into chunks of at most
-    ~_AI_REWRITE_MAX_TOKENS tokens (≈ 60K chars) and each chunk is rewritten
+    ~_AI_REWRITE_MAX_TOKENS tokens (≈ 36K chars) and each chunk is rewritten
     in its own request. The chunks are joined with blank lines to mirror the
     paragraph structure of the input.
 
@@ -787,27 +804,41 @@ def _ai_rewrite_combined_unit(unit, api_key, model, stop_event=None, post_event=
     """Rewrite several chapters in one AI request, joined by
     _AI_PART_MARKER, and return a list of rewritten pieces matching `unit`.
 
-    Falls back to one request per piece if the model does not preserve the
-    separators (or returns a piece count that does not match), so a stray
-    marker can never merge or drop a chapter's text.
+    Falls back to one request per piece if the combined response hits the
+    output token limit or does not preserve the separators (or returns a piece
+    count that does not match), so a stray marker or truncation can never
+    merge or drop a chapter's text.
     """
     combined = _AI_PART_JOIN.join(text for _, text in unit)
-    rewritten = _ai_rewrite_single_chunk(
-        combined, api_key, model, stop_event=stop_event, post_event=post_event,
-        tts_engine=tts_engine, chatterbox_model=chatterbox_model,
-        part_separator=_AI_PART_MARKER, part_count=len(unit), use_model_fallback=use_model_fallback)
-    parts = [part.strip() for part in rewritten.split(_AI_PART_MARKER)]
-    if len(parts) == len(unit) and all(parts):
-        return parts
+    try:
+        rewritten = _ai_rewrite_single_chunk(
+            combined, api_key, model, stop_event=stop_event, post_event=post_event,
+            tts_engine=tts_engine, chatterbox_model=chatterbox_model,
+            part_separator=_AI_PART_MARKER, part_count=len(unit),
+            use_model_fallback=use_model_fallback, _raise_on_truncation=True)
+    except AITruncatedError as exc:
+        print(f'\033[93m[AI] Combined chapter request truncated ({exc}); '
+              'rewriting each chapter separately.\033[0m')
+        rewritten = None
 
-    print('\033[93mAI rewrite did not preserve chapter separators; '
-          'rewriting each chapter separately.\033[0m')
-    return [
-        _ai_rewrite_single_chunk(text, api_key, model, stop_event=stop_event,
-                                 post_event=post_event, tts_engine=tts_engine,
-                                 chatterbox_model=chatterbox_model, use_model_fallback=use_model_fallback)
-        for _, text in unit
-    ]
+    if rewritten is not None:
+        parts = [part.strip() for part in rewritten.split(_AI_PART_MARKER)]
+        if len(parts) == len(unit) and all(parts):
+            return parts
+        print('\033[93mAI rewrite did not preserve chapter separators; '
+              'rewriting each chapter separately.\033[0m')
+
+    results = []
+    for _, text in unit:
+        if stop_event and stop_event.is_set():
+            results.append(text)
+            continue
+        results.append(
+            _ai_rewrite_single_chunk(
+                text, api_key, model, stop_event=stop_event,
+                post_event=post_event, tts_engine=tts_engine,
+                chatterbox_model=chatterbox_model, use_model_fallback=use_model_fallback))
+    return results
 
 
 def _rewrite_packed_unit(unit, api_key, model, stop_event=None, post_event=None,
@@ -881,7 +912,7 @@ def iter_correct_phonetics_ai_chapters(chapters, api_key, model='gemini-flash',
 
     `chapters` is a list of (chapter_index, text). Chapters below
     ~1K tokens are merged with the leading part of the next chapter, and
-    every request is kept at or below ~15K tokens (whole chapters are packed
+    every request is kept at or below ~9K tokens (whole chapters are packed
     first, splitting a chapter at a real boundary only to top up a request
     that would otherwise close too small).
 
@@ -926,7 +957,8 @@ def correct_phonetics_ai_chapters(chapters, api_key, model='gemini-flash',
 
 def _ai_rewrite_single_chunk(text, api_key, model='gemini-flash', stop_event=None, post_event=None,
                              tts_engine='kokoro', chatterbox_model=None,
-                             part_separator=None, part_count=0, use_model_fallback=True):
+                             part_separator=None, part_count=0, use_model_fallback=True,
+                             _raise_on_truncation=False, _split_depth=0):
     """Single-chunk AI call used by correct_phonetics_ai. Falls back to
     the original text on any failure or invalid output (after retries).
 
@@ -992,6 +1024,30 @@ def _ai_rewrite_single_chunk(text, api_key, model='gemini-flash', stop_event=Non
                 models=_ai_models_for(model))
         else:
             response = _call_gemini_with_retry(lambda: _do_call(model), stop_event=stop_event, post_event=post_event)
+    except AITruncatedError as e:
+        if _raise_on_truncation:
+            raise
+        if (_split_depth < _AI_TRUNCATION_MAX_SPLITS
+                and len(text) >= _AI_TRUNCATION_MIN_SPLIT_CHARS):
+            prefix, rest = _ai_take_prefix(text, len(text) // 2)
+            if prefix and rest and len(prefix) < len(text) and len(rest) < len(text):
+                print(f'\033[93m[AI] Response truncated ({e}); splitting '
+                      f'{len(text):,}-char chunk into {len(prefix):,} + {len(rest):,} '
+                      f'chars and retrying...\033[0m')
+                prefix_out = _ai_rewrite_single_chunk(
+                    prefix, api_key, model, stop_event=stop_event, post_event=post_event,
+                    tts_engine=tts_engine, chatterbox_model=chatterbox_model,
+                    use_model_fallback=use_model_fallback, _split_depth=_split_depth + 1)
+                if stop_event and stop_event.is_set():
+                    return text
+                rest_out = _ai_rewrite_single_chunk(
+                    rest, api_key, model, stop_event=stop_event, post_event=post_event,
+                    tts_engine=tts_engine, chatterbox_model=chatterbox_model,
+                    use_model_fallback=use_model_fallback, _split_depth=_split_depth + 1)
+                return f'{prefix_out}\n\n{rest_out}'
+        print(f'\033[91mAI rewrite truncated and cannot be split further, '
+              f'keeping original text for this chunk: {e}\033[0m')
+        return text
     except Exception as e:
         print(f'\033[91mAI rewrite failed, keeping original text for this chunk: {e}\033[0m')
         return text

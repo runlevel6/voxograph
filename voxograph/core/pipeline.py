@@ -1,6 +1,7 @@
 """voxograph.core.pipeline - Top-level audiobook synthesis pipeline (core.main)."""
 
 
+import gc
 import torch.cuda
 import soundfile
 import numpy as np
@@ -502,9 +503,12 @@ def main(file_path, voice=None, pick_manually=False, speed=1, output_folder='.',
                 if post_event:
                     post_event('CORE_CHAPTER_FINISHED', chapter_index=chapter.chapter_index)
                 print(f'Chapter {i} read in {delta_seconds:.2f} seconds ({chars_per_sec:.0f} characters per second)')
+                del final_audio
             else:
                 print(f'Warning: No audio generated for chapter {i}')
                 chapter_wav_files.remove(chapter_wav_path)
+            audio_segments = None
+            gc.collect()
     finally:
         if bridge is not None:
             bridge.close()

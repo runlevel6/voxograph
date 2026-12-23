@@ -80,6 +80,8 @@ from voxograph.core.nlp import (
     set_espeak_library,
 )
 from voxograph.core.ai import (
+    AITimeoutError,
+    AITruncatedError,
     _ai_models_for,
     _ai_rewrite_single_chunk,
     _ai_split_paragraphs,
@@ -186,6 +188,8 @@ __all__ = [
     'VOICE_SAMPLE_TEXT',
     'VOICE_SAMPLE_TEXT_VERSION',
     'VOICE_SAMPLE_TRIM_THRESHOLD',
+    'AITimeoutError',
+    'AITruncatedError',
     'ai_provider_for_model',
     'DeepSeekAPIError',
     'chapter_beginning_one_liner',
